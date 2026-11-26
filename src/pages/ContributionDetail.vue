@@ -15,8 +15,8 @@
         icon="evaluation"
       >
         <template #actions>
-          <HhButton variant="ghost" size="sm" @click="$router.push('/evaluation/contributions')">
-            ← Back to list
+          <HhButton variant="ghost" size="sm" @click="goBack">
+            {{ backTarget.label }}
           </HhButton>
           <ContributionLink :contribution-id="contributionId" />
         </template>
@@ -863,6 +863,51 @@ const route = useRoute()
 const router = useRouter()
 const { evaluator } = useEvaluator()
 
+// Where the "back" button returns to. The origin travels in the `?from=` query
+// (rather than in-memory state) on purpose: a query param survives a full page
+// reload and is reproduced by a deep/shared link, so the correct back button
+// still shows after either. Keyed by the `from` query value, which is a closed
+// whitelist: we NEVER navigate to a raw query string, only to one of these vetted
+// named routes. Anything not in the whitelist (missing, unknown, hostile, or a
+// non-string) falls back to the contribution list.
+const BACK_TARGETS = {
+  'votes-stance': { name: 'votes-stance', label: '← Back to Votes vs. Stance' },
+}
+const DEFAULT_BACK = { name: 'contribution-list', label: '← Back to list' }
+
+// The resolved back target for the current `from`. Object.hasOwn guards against
+// inherited keys (e.g. 'constructor') so a hostile `from` can never resolve to a
+// prototype member; the result is always one of our own vetted entries.
+const backTarget = computed(() => {
+  const f = route.query.from
+  if (typeof f === 'string' && Object.hasOwn(BACK_TARGETS, f)) {
+    return BACK_TARGETS[f]
+  }
+  return DEFAULT_BACK
+})
+
+/**
+ * Navigate back from the contribution detail page.
+ *
+ * When the user came from the Votes vs. Stance page AND the previous history
+ * entry is that page, pop the history stack (router.back) so they land exactly
+ * where they were (scroll + sort restored by VotesStance). Otherwise push the
+ * target route by name. The default target always pushes the contribution list.
+ */
+function goBack() {
+  const target = backTarget.value
+  if (target.name === 'votes-stance') {
+    const back = window.history.state?.back
+    // Compare only the path (strip any query string) against the known route.
+    const backPath = typeof back === 'string' ? back.split('?')[0] : ''
+    if (backPath.endsWith('/evaluation/votes-stance')) {
+      router.back()
+      return
+    }
+  }
+  router.push({ name: target.name })
+}
+
 const contributionId = Number(route.params.id)
 const loading = ref(true)
 const error = ref(false)
@@ -1083,7 +1128,15 @@ const remainingContributionsCount = computed(() => {
 
 function goToNextContribution() {
   if (nextContributionId.value) {
-    router.push(`/evaluation/contributions/${nextContributionId.value}`)
+    // Preserve the Votes-vs-Stance origin so the next contribution's back button
+    // still points there; carry nothing otherwise (keeps the default "back to
+    // list" behaviour for the normal list -> detail flow).
+    const query = route.query.from === 'votes-stance' ? { from: 'votes-stance' } : undefined
+    router.push({
+      name: 'contribution-detail',
+      params: { id: nextContributionId.value },
+      query,
+    })
   } else {
     // All done! Redirect to overview with success message
     router.push('/evaluation?message=all_complete')

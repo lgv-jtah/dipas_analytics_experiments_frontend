@@ -5,11 +5,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
+// `to` is now a location object (named route), so the stub must NOT bind it as an
+// href (that would stringify the object to "[object Object]"). The tests assert the
+// `to` prop directly instead.
 vi.mock('vue-router', () => ({
   RouterLink: {
     name: 'RouterLink',
     props: ['to', 'title'],
-    template: '<a class="router-link" :href="to"><slot /></a>',
+    template: '<a class="router-link"><slot /></a>',
   },
 }))
 
@@ -79,5 +82,33 @@ describe('KeyMessageOverview original-contribution links', () => {
     expect(wrapper.text()).toContain('#83')
     expect(wrapper.text()).toContain('5 / 1 / 0')
     expect(wrapper.text()).toContain('0 / 4 / 1')
+  })
+
+  it('links each RouterLink to the named detail route tagged from votes-stance', async () => {
+    const wrapper = await mountOverview()
+    const links = wrapper.findAllComponents({ name: 'RouterLink' })
+    // One in "most agreed" (id 83) and one in "most rejected" (id 7).
+    expect(links).toHaveLength(2)
+    expect(links[0].props('to')).toEqual({
+      name: 'contribution-detail',
+      params: { id: 83 },
+      query: { from: 'votes-stance' },
+    })
+    expect(links[1].props('to')).toEqual({
+      name: 'contribution-detail',
+      params: { id: 7 },
+      query: { from: 'votes-stance' },
+    })
+  })
+
+  it('emits "loaded" once after a successful fetch', async () => {
+    const wrapper = await mountOverview()
+    expect(wrapper.emitted('loaded')).toHaveLength(1)
+  })
+
+  it('emits "loaded" even when the fetch fails', async () => {
+    getKeyMessageOverview.mockRejectedValue(new Error('boom'))
+    const wrapper = await mountOverview()
+    expect(wrapper.emitted('loaded')).toHaveLength(1)
   })
 })

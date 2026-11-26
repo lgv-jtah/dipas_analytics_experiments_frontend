@@ -110,9 +110,14 @@ const props = defineProps({
   rows: { type: Array, required: true },
   // Map of String(contribution_id) -> short title. Missing ids render id-only.
   titles: { type: Object, default: () => ({}) },
+  // Optional controlled sort key (v-model:sort). When null/absent the component
+  // owns its sort state internally; when provided, the parent drives it. This lets
+  // the Votes vs. Stance page save and restore the chosen sort without otherwise
+  // changing this component's behaviour.
+  sort: { type: String, default: null },
 })
 
-const emit = defineEmits(['select'])
+const emit = defineEmits(['select', 'update:sort'])
 
 // `t` is the base (votesStance.js) string set VoteStanceBars expects; `x` is the
 // extra (votesStanceExtra.js) chrome string set for this section. Both follow the
@@ -125,7 +130,17 @@ const x = computed(() => getVotesStanceExtraStrings(lang.value))
 // that line; an empty value plus the :deep rule below leaves nothing visible).
 const barStrings = computed(() => ({ ...t.value, descriptiveNote: '' }))
 
-const sortKey = ref('gap')
+// Sort key with an internal fallback: when the parent does not control `sort`
+// (prop is null), `internalSort` holds the value; when it does, `props.sort` wins
+// and writes are forwarded via update:sort. Either way the <select> v-model works.
+const internalSort = ref('gap')
+const sortKey = computed({
+  get: () => props.sort ?? internalSort.value,
+  set: (value) => {
+    internalSort.value = value
+    emit('update:sort', value)
+  },
+})
 
 /**
  * The comments-minus-thumbs gap for a row, as a 0..1 fraction. Returning null for

@@ -6,9 +6,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { shallowMount, flushPromises } from '@vue/test-utils'
 
+// Mutable route query plus shared push/back spies, hoisted so the mock factory can
+// close over them and each test can set the query before mounting.
+const { push, back, routeQuery } = vi.hoisted(() => ({
+  push: vi.fn(),
+  back: vi.fn(),
+  routeQuery: { value: {} },
+}))
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { id: '10' } }),
-  useRouter: () => ({ push: vi.fn() }),
+  useRoute: () => ({ params: { id: '10' }, query: routeQuery.value }),
+  useRouter: () => ({ push, back }),
 }))
 
 const { evaluatorRef } = vi.hoisted(() => ({ evaluatorRef: { value: null } }))
@@ -67,6 +74,11 @@ const GOLD = [
 
 beforeEach(() => {
   evaluatorRef.value = null
+  push.mockReset()
+  back.mockReset()
+  routeQuery.value = {}
+  // Clear any history.back left by a previous goBack test.
+  window.history.replaceState(null, '')
   Object.values(api).forEach((fn) => fn.mockReset())
   api.getContribution.mockResolvedValue({ contribution_content: 'ABCDEFGHIJ' })
   api.getKeyMessages.mockResolvedValue([])
@@ -124,6 +136,69 @@ describe('ContributionDetail highlight wiring', () => {
   })
 })
 
+describe('ContributionDetail back button', () => {
+  it('defaults to the "Back to list" target and pushes the contribution list', async () => {
+    // No `from` query -> default back target.
+    const wrapper = await mountDetail()
+    expect(wrapper.vm.backTarget.label).toBe('← Back to list')
+    expect(wrapper.vm.backTarget.name).toBe('contribution-list')
+    wrapper.vm.goBack()
+    expect(push).toHaveBeenCalledWith({ name: 'contribution-list' })
+    expect(back).not.toHaveBeenCalled()
+  })
+
+  it('shows the Votes-vs-Stance label when from=votes-stance', async () => {
+    routeQuery.value = { from: 'votes-stance' }
+    const wrapper = await mountDetail()
+    expect(wrapper.vm.backTarget.label).toBe('← Back to Votes vs. Stance')
+    expect(wrapper.vm.backTarget.name).toBe('votes-stance')
+  })
+
+  it('pops history when the previous entry is the votes-stance page', async () => {
+    routeQuery.value = { from: 'votes-stance' }
+    // Path (with a query) before the current entry is the votes-stance page.
+    window.history.replaceState({ back: '/evaluation/votes-stance?foo=bar' }, '')
+    const wrapper = await mountDetail()
+    wrapper.vm.goBack()
+    expect(back).toHaveBeenCalledTimes(1)
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('pushes the named votes-stance route when history does not point there', async () => {
+    routeQuery.value = { from: 'votes-stance' }
+    window.history.replaceState({ back: '/evaluation/contributions' }, '')
+    const wrapper = await mountDetail()
+    wrapper.vm.goBack()
+    expect(push).toHaveBeenCalledWith({ name: 'votes-stance' })
+    expect(back).not.toHaveBeenCalled()
+  })
+
+  it('pushes the named votes-stance route when there is no history state', async () => {
+    routeQuery.value = { from: 'votes-stance' }
+    window.history.replaceState(null, '')
+    const wrapper = await mountDetail()
+    wrapper.vm.goBack()
+    expect(push).toHaveBeenCalledWith({ name: 'votes-stance' })
+    expect(back).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['an unknown string', 'evil'],
+    ['a raw path', '/evaluation/votes-stance'],
+    ['an inherited key', 'constructor'],
+    ['a non-string (array)', ['votes-stance']],
+  ])('falls back to the list target for %s and never navigates to a raw value', async (_label, from) => {
+    routeQuery.value = { from }
+    const wrapper = await mountDetail()
+    expect(wrapper.vm.backTarget).toEqual({ name: 'contribution-list', label: '← Back to list' })
+    wrapper.vm.goBack()
+    expect(push).toHaveBeenCalledWith({ name: 'contribution-list' })
+    // The raw query value is never passed to the router.
+    expect(push).not.toHaveBeenCalledWith(from)
+    expect(back).not.toHaveBeenCalled()
+  })
+})
+
 describe('ContributionDetail with evaluator + model key messages', () => {
   beforeEach(() => {
     evaluatorRef.value = 'alice'
@@ -177,5 +252,28 @@ describe('ContributionDetail with evaluator + model key messages', () => {
   it('loads the votes-stance panel when the export is present', async () => {
     await mountDetail()
     expect(api.getContributionVotesStance).toHaveBeenCalled()
+  })
+
+  it('Next FAB preserves from=votes-stance into the next contribution', async () => {
+    routeQuery.value = { from: 'votes-stance' }
+    const wrapper = await mountDetail()
+    // Stats: contribution 11 is untouched, so it is the next target.
+    expect(wrapper.vm.nextContributionId).toBe(11)
+    wrapper.vm.goToNextContribution()
+    expect(push).toHaveBeenCalledWith({
+      name: 'contribution-detail',
+      params: { id: 11 },
+      query: { from: 'votes-stance' },
+    })
+  })
+
+  it('Next FAB carries no query when the user did not come from votes-stance', async () => {
+    const wrapper = await mountDetail()
+    wrapper.vm.goToNextContribution()
+    expect(push).toHaveBeenCalledWith({
+      name: 'contribution-detail',
+      params: { id: 11 },
+      query: undefined,
+    })
   })
 })

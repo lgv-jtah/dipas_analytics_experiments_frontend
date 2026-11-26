@@ -15,9 +15,15 @@ import {
 } from '../../services/api.js'
 import { makeTitle } from '../../i18n/votesStanceExtra.js'
 
-// Router push spy, hoisted so the vi.mock factory can close over it.
-const { push } = vi.hoisted(() => ({ push: vi.fn() }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
+// Router push spy + a place to capture the onBeforeRouteLeave guard the page
+// registers, both hoisted so the vi.mock factory can close over them.
+const { push, leaveGuards } = vi.hoisted(() => ({ push: vi.fn(), leaveGuards: [] }))
+vi.mock('vue-router', () => ({
+  useRouter: () => ({ push }),
+  onBeforeRouteLeave: (fn) => {
+    leaveGuards.push(fn)
+  },
+}))
 
 vi.mock('../../services/api.js', () => ({
   getVotesStanceSnapshotInfo: vi.fn(),
@@ -45,10 +51,44 @@ vi.mock('../../composables/useVotesStanceLang.js', async () => {
 // select with the first row's id so the page's routing can be exercised.
 const CardsStub = {
   name: 'ContributionCardsSection',
-  props: ['rows', 'titles'],
-  emits: ['select'],
+  // `sort` is bound via v-model:sort from the page, so capturing it here lets the
+  // restore tests assert the mirrored card-sort value.
+  props: ['rows', 'titles', 'sort'],
+  emits: ['select', 'update:sort'],
   template:
     '<button class="cards" @click="$emit(\'select\', rows[0].contribution_id)"></button>',
+}
+
+// The summary and key-message-overview blocks fetch their own data and emit
+// 'loaded' when that settles; the page waits for both before restoring scroll.
+// The default stubs emit on mount so the restore completes within flushPromises;
+// the "manual" variants never auto-emit, so a test can control the timing (or
+// withhold the signal to exercise the timeout fallback).
+const SummaryStub = {
+  name: 'VotesStanceSummary',
+  emits: ['loaded'],
+  mounted() {
+    this.$emit('loaded')
+  },
+  template: '<div class="summary-stub"></div>',
+}
+const KmStub = {
+  name: 'KeyMessageOverview',
+  emits: ['loaded'],
+  mounted() {
+    this.$emit('loaded')
+  },
+  template: '<div class="km-stub"></div>',
+}
+const SummaryStubManual = {
+  name: 'VotesStanceSummary',
+  emits: ['loaded'],
+  template: '<div class="summary-stub"></div>',
+}
+const KmStubManual = {
+  name: 'KeyMessageOverview',
+  emits: ['loaded'],
+  template: '<div class="km-stub"></div>',
 }
 
 const stubs = {
@@ -58,9 +98,16 @@ const stubs = {
   PageHeader: true,
   LanguageToggle: true,
   StanceScatter: true,
-  VotesStanceSummary: true,
-  KeyMessageOverview: true,
+  VotesStanceSummary: SummaryStub,
+  KeyMessageOverview: KmStub,
   ContributionCardsSection: CardsStub,
+}
+
+// Stubs whose summary/KM blocks do NOT auto-emit 'loaded', for timing control.
+const manualStubs = {
+  ...stubs,
+  VotesStanceSummary: SummaryStubManual,
+  KeyMessageOverview: KmStubManual,
 }
 
 const overviewRows = [
@@ -98,10 +145,25 @@ async function mountPage() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  // Each mount registers a fresh leave guard; start from an empty list.
+  leaveGuards.length = 0
+  sessionStorage.clear()
+  // Deterministic, resettable scroll position for the save/restore tests.
+  Object.defineProperty(window, 'scrollY', { value: 0, configurable: true })
   getVotesStanceSnapshotInfo.mockResolvedValue({ snapshot_utc: '2024-01-01', note: '' })
   getVotesStanceOverview.mockResolvedValue(overviewRows)
   getContributions.mockResolvedValue(contributionList)
 })
+
+// Invoke the most recently registered onBeforeRouteLeave guard as the router would.
+function triggerLeave(to) {
+  leaveGuards[leaveGuards.length - 1](to, {}, () => {})
+}
+
+// Index of the active (sorted) table-header column, or -1 if none is active.
+function activeThIndex(wrapper) {
+  return wrapper.findAll('th').findIndex((th) => th.classes().includes('vs-th--active'))
+}
 
 describe('VotesStance per-contribution cards wiring', () => {
   it('loads the overview and the contribution titles on mount', async () => {
@@ -122,10 +184,14 @@ describe('VotesStance per-contribution cards wiring', () => {
     expect(cards.props('rows')).toHaveLength(2)
   })
 
-  it('routes to the contribution detail page on select', async () => {
+  it('routes to the contribution detail page on select, tagged from votes-stance', async () => {
     const wrapper = await mountPage()
     await wrapper.find('.cards').trigger('click')
-    expect(push).toHaveBeenCalledWith('/evaluation/contributions/22159')
+    expect(push).toHaveBeenCalledWith({
+      name: 'contribution-detail',
+      params: { id: 22159 },
+      query: { from: 'votes-stance' },
+    })
   })
 
   it('keeps working when the contributions request fails (empty titles)', async () => {
@@ -150,5 +216,212 @@ describe('VotesStance per-contribution cards wiring', () => {
     const hrefs = links.map((l) => l.attributes('href'))
     expect(hrefs.some((h) => h.includes('/contribution/22159'))).toBe(true)
     expect(hrefs.some((h) => h.includes('/contribution/83'))).toBe(true)
+  })
+})
+
+const RETURN_KEY = 'votesStance.returnState'
+
+describe('VotesStance return-position restore', () => {
+  it('saves scroll + sort when leaving to a contribution detail', async () => {
+    await mountPage()
+    Object.defineProperty(window, 'scrollY', { value: 123, configurable: true })
+    triggerLeave({ name: 'contribution-detail' })
+    const saved = JSON.parse(sessionStorage.getItem(RETURN_KEY))
+    expect(saved).toEqual({
+      scrollY: 123,
+      cardSort: 'gap',
+      tableSortKey: 'contribution_id',
+      tableSortDir: 'asc',
+    })
+  })
+
+  it('does not save when leaving to any other route', async () => {
+    await mountPage()
+    triggerLeave({ name: 'contribution-list' })
+    expect(sessionStorage.getItem(RETURN_KEY)).toBeNull()
+  })
+
+  it('restores sort + scroll from a saved snapshot and clears the key', async () => {
+    sessionStorage.setItem(
+      RETURN_KEY,
+      JSON.stringify({
+        scrollY: 250,
+        cardSort: 'thumbs',
+        tableSortKey: 'n_comments',
+        tableSortDir: 'desc',
+      })
+    )
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const wrapper = await mountPage()
+    // Card sort mirrored into the (v-model:sort) cards section.
+    expect(wrapper.findComponent(CardsStub).props('sort')).toBe('thumbs')
+    // Table sort applied: n_comments is the 5th column (index 4), descending.
+    expect(activeThIndex(wrapper)).toBe(4)
+    expect(wrapper.find('th.vs-th--active').text()).toContain('▼')
+    // Scroll restored once the data rendered.
+    expect(scrollTo).toHaveBeenCalledWith(0, 250)
+    // Restore-once: the key is consumed.
+    expect(sessionStorage.getItem(RETURN_KEY)).toBeNull()
+    scrollTo.mockRestore()
+  })
+
+  it('ignores a non-JSON saved snapshot and keeps defaults', async () => {
+    sessionStorage.setItem(RETURN_KEY, 'not-json{{{')
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const wrapper = await mountPage()
+    expect(wrapper.findComponent(CardsStub).props('sort')).toBe('gap')
+    expect(activeThIndex(wrapper)).toBe(0)
+    expect(scrollTo).not.toHaveBeenCalled()
+    expect(sessionStorage.getItem(RETURN_KEY)).toBeNull()
+    scrollTo.mockRestore()
+  })
+
+  it('ignores unknown sort values and a non-finite scrollY', async () => {
+    sessionStorage.setItem(
+      RETURN_KEY,
+      JSON.stringify({
+        scrollY: 'lots',
+        cardSort: 'bogus',
+        tableSortKey: 'evil',
+        tableSortDir: 'sideways',
+      })
+    )
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const wrapper = await mountPage()
+    expect(wrapper.findComponent(CardsStub).props('sort')).toBe('gap')
+    expect(activeThIndex(wrapper)).toBe(0)
+    expect(scrollTo).not.toHaveBeenCalled()
+    scrollTo.mockRestore()
+  })
+
+  it('does not scroll when there is no saved snapshot', async () => {
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    await mountPage()
+    expect(scrollTo).not.toHaveBeenCalled()
+    scrollTo.mockRestore()
+  })
+
+  it('survives sessionStorage throwing on read, write and remove', async () => {
+    const getItem = vi
+      .spyOn(Storage.prototype, 'getItem')
+      .mockImplementation(() => {
+        throw new Error('blocked')
+      })
+    const setItem = vi
+      .spyOn(Storage.prototype, 'setItem')
+      .mockImplementation(() => {
+        throw new Error('blocked')
+      })
+    const removeItem = vi
+      .spyOn(Storage.prototype, 'removeItem')
+      .mockImplementation(() => {
+        throw new Error('blocked')
+      })
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+
+    const wrapper = await mountPage()
+    // The page still renders normally despite storage being unavailable.
+    expect(wrapper.findComponent(CardsStub).exists()).toBe(true)
+    expect(scrollTo).not.toHaveBeenCalled()
+    // Leaving to a detail page must not throw even though the write fails.
+    expect(() => triggerLeave({ name: 'contribution-detail' })).not.toThrow()
+
+    getItem.mockRestore()
+    setItem.mockRestore()
+    removeItem.mockRestore()
+    scrollTo.mockRestore()
+  })
+
+  it('waits for the summary and key-message blocks (which render above the table) before restoring scroll', async () => {
+    sessionStorage.setItem(
+      RETURN_KEY,
+      JSON.stringify({
+        scrollY: 200,
+        cardSort: 'gap',
+        tableSortKey: 'contribution_id',
+        tableSortDir: 'asc',
+      })
+    )
+    const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    // Summary/KM stubs that do not auto-emit: this page's own loads settle first.
+    const wrapper = mount(VotesStance, { global: { stubs: manualStubs } })
+    await flushPromises()
+    await wrapper.vm.$nextTick()
+    // Page's own data is ready, but neither block above the table has settled yet.
+    expect(scrollTo).not.toHaveBeenCalled()
+
+    // Only the summary has settled -> still waiting on the key-message overview.
+    wrapper.findComponent({ name: 'VotesStanceSummary' }).vm.$emit('loaded')
+    await flushPromises()
+    expect(scrollTo).not.toHaveBeenCalled()
+
+    // Both blocks settled -> the page has its full height, so scroll is restored.
+    wrapper.findComponent({ name: 'KeyMessageOverview' }).vm.$emit('loaded')
+    await flushPromises()
+    await wrapper.vm.$nextTick()
+    expect(scrollTo).toHaveBeenCalledWith(0, 200)
+    scrollTo.mockRestore()
+  })
+
+  it('restores scroll via the timeout fallback when a block never settles', async () => {
+    vi.useFakeTimers()
+    try {
+      sessionStorage.setItem(
+        RETURN_KEY,
+        JSON.stringify({
+          scrollY: 300,
+          cardSort: 'gap',
+          tableSortKey: 'contribution_id',
+          tableSortDir: 'asc',
+        })
+      )
+      const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+      // Neither block ever emits 'loaded'.
+      mount(VotesStance, { global: { stubs: manualStubs } })
+      // Let the page's own async loads resolve, without firing the timeout yet.
+      await vi.advanceTimersByTimeAsync(0)
+      expect(scrollTo).not.toHaveBeenCalled()
+      // Advance past the restore timeout: the hung blocks are given up on.
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(scrollTo).toHaveBeenCalledWith(0, 300)
+      scrollTo.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not scroll (and clears its timer) when the page is left before the wait settles', async () => {
+    vi.useFakeTimers()
+    try {
+      sessionStorage.setItem(
+        RETURN_KEY,
+        JSON.stringify({
+          scrollY: 400,
+          cardSort: 'gap',
+          tableSortKey: 'contribution_id',
+          tableSortDir: 'asc',
+        })
+      )
+      const scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+      // Blocks never settle, so the restore is still waiting on the timeout.
+      const wrapper = mount(VotesStance, { global: { stubs: manualStubs } })
+      // Page's own loads resolve and the restore timer gets scheduled (not fired).
+      await vi.advanceTimersByTimeAsync(0)
+      expect(vi.getTimerCount()).toBe(1)
+      expect(scrollTo).not.toHaveBeenCalled()
+
+      // User leaves the page before the wait settles.
+      wrapper.unmount()
+      // The pending restore timeout is cleared on teardown (no leak).
+      expect(vi.getTimerCount()).toBe(0)
+
+      // Even past the timeout, and even if a late 'loaded' arrived, nothing scrolls
+      // the now-unmounted page.
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(scrollTo).not.toHaveBeenCalled()
+      scrollTo.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
