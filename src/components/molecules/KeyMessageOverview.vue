@@ -30,7 +30,8 @@
                  contribution detail page, the ContributionLink (external-link icon)
                  opens the original contribution on beteiligung.hamburg in a new tab
                  and renders nothing when the id has no mapped URL. -->
-            <RouterLink class="kmo__link" :to="`/evaluation/contributions/${item.contribution_id}`"
+            <RouterLink class="kmo__link"
+                        :to="{ name: 'contribution-detail', params: { id: item.contribution_id }, query: { from: 'votes-stance' } }"
                         :title="interpolate(x.openContribution, { id: item.contribution_id })">
               #{{ item.contribution_id }}
             </RouterLink>
@@ -48,7 +49,8 @@
         </p>
         <ol v-else class="kmo__list">
           <li v-for="item in mostRejected" :key="`r-${item.contribution_id}-${item.key_message}`" class="kmo__item">
-            <RouterLink class="kmo__link" :to="`/evaluation/contributions/${item.contribution_id}`"
+            <RouterLink class="kmo__link"
+                        :to="{ name: 'contribution-detail', params: { id: item.contribution_id }, query: { from: 'votes-stance' } }"
                         :title="interpolate(x.openContribution, { id: item.contribution_id })">
               #{{ item.contribution_id }}
             </RouterLink>
@@ -76,6 +78,10 @@ import { getKeyMessageOverview } from '../../services/api.js'
 import { useVotesStanceStrings } from '../../composables/useVotesStanceLang.js'
 import { getVotesStanceExtraStrings, interpolate } from '../../i18n/votesStanceExtra.js'
 
+// `loaded` fires once the overview fetch settles (success or error), so the parent
+// page can wait for this block to finish growing before restoring scroll.
+const emit = defineEmits(['loaded'])
+
 const { lang } = useVotesStanceStrings()
 const x = computed(() => getVotesStanceExtraStrings(lang.value))
 
@@ -98,6 +104,8 @@ onMounted(async () => {
     error.value = true
   } finally {
     loading.value = false
+    // Signal the parent regardless of outcome so scroll restore is not blocked.
+    emit('loaded')
   }
 })
 </script>

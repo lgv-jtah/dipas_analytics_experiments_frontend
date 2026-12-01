@@ -35,19 +35,20 @@
     </HhCard>
 
     <!-- Headline summary (gold only), over the shared contributions -->
-    <VotesStanceSummary />
+    <VotesStanceSummary @loaded="onSummaryLoaded" />
 
     <!-- Per-contribution cards (the shared contributions from the backend): one
          thumbs bar + one comment-stance bar each -->
     <ContributionCardsSection
       v-if="!loading && !error"
+      v-model:sort="cardSort"
       :rows="rows"
       :titles="titles"
       @select="goToContribution"
     />
 
     <!-- Most agreed-with / most rejected gold key messages -->
-    <KeyMessageOverview />
+    <KeyMessageOverview @loaded="onKmLoaded" />
 
     <!-- States -->
     <div v-if="loading" class="vs-state">
@@ -126,8 +127,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { useRouter, onBeforeRouteLeave } from 'vue-router'
 import AppShell from '../components/templates/AppShell.vue'
 import PageHeader from '../components/molecules/PageHeader.vue'
 import HhCard from '../components/molecules/HhCard.vue'
@@ -187,6 +188,124 @@ const activeColumns = computed(() =>
 
 const sortKey = ref('contribution_id')
 const sortDir = ref('asc')
+
+// The per-contribution cards own their own sort control; we mirror it here (via
+// v-model:sort) only so it can be saved and restored across a detail-page round
+// trip. 'gap' is the cards section's own default.
+const cardSort = ref('gap')
+
+// --- Return-position restore (scoped to this page) ------------------------------
+// When the user opens a contribution detail from here and comes back, native
+// scroll restoration lands at the top because the page re-mounts and refetches.
+// We save a small snapshot on the way out and replay it once the data is back.
+// Everything is best-effort: a missing/blocked/corrupt store is simply ignored and
+// the page behaves exactly as before.
+const RETURN_KEY = 'votesStance.returnState'
+// Upper bound on how long the scroll restore waits for the self-fetching blocks
+// above the table (summary, key-message overview) before giving up, so a hung
+// request can never block the restore.
+const RESTORE_TIMEOUT_MS = 3000
+const CARD_SORTS = ['gap', 'thumbs', 'id']
+const TABLE_SORT_KEYS = [
+  'contribution_id',
+  'thumbs_up_share',
+  'comment_favor_share',
+  'difference',
+  'n_comments',
+  'counts',
+  'live_pairs_verified',
+]
+const SORT_DIRS = ['asc', 'desc']
+
+/**
+ * Persist the current scroll position and sort state so a return to this page can
+ * restore them. Any failure (storage unavailable, quota, serialization) is
+ * swallowed: saving is a convenience, never required for the page to work.
+ */
+function saveReturnState() {
+  try {
+    const state = {
+      scrollY: window.scrollY,
+      cardSort: cardSort.value,
+      tableSortKey: sortKey.value,
+      tableSortDir: sortDir.value,
+    }
+    sessionStorage.setItem(RETURN_KEY, JSON.stringify(state))
+  } catch {
+    // Ignore: storage may be unavailable (private mode, blocked, full).
+  }
+}
+
+/**
+ * Read the saved snapshot and remove it immediately (restore-once semantics), so a
+ * later fresh visit does not re-apply a stale position. Returns a plain object or
+ * null; parsing/storage errors yield null.
+ *
+ * @returns {object|null}
+ */
+function readAndClearReturnState() {
+  let raw
+  try {
+    raw = sessionStorage.getItem(RETURN_KEY)
+    sessionStorage.removeItem(RETURN_KEY)
+  } catch {
+    return null
+  }
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Apply the sort parts of a saved snapshot, validating each field against its
+ * known value set. Unknown or malformed values are ignored, leaving the default.
+ *
+ * @param {object} state - A snapshot from readAndClearReturnState.
+ */
+function applySortState(state) {
+  if (CARD_SORTS.includes(state.cardSort)) cardSort.value = state.cardSort
+  if (TABLE_SORT_KEYS.includes(state.tableSortKey)) sortKey.value = state.tableSortKey
+  if (SORT_DIRS.includes(state.tableSortDir)) sortDir.value = state.tableSortDir
+}
+
+// The summary and key-message-overview blocks render ABOVE the table and fetch
+// their own data in their own onMounted, growing the page after this page's own
+// loads settle. To restore scroll accurately we must wait for them too. Each block
+// emits 'loaded' when its fetch settles; we resolve a promise per block on that
+// event. The promises are created here (before mount) so an 'loaded' emitted during
+// the children's mount is never missed.
+/**
+ * Build a deferred promise: a promise plus its own `resolve`, so code elsewhere
+ * (the child's 'loaded' handler) can settle it later.
+ *
+ * @returns {{promise: Promise<void>, resolve: () => void}}
+ */
+function createLoadedSignal() {
+  let resolve
+  const promise = new Promise((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+const summarySignal = createLoadedSignal()
+const kmSignal = createLoadedSignal()
+function onSummaryLoaded() {
+  summarySignal.resolve()
+}
+function onKmLoaded() {
+  kmSignal.resolve()
+}
+
+// Save on the way to a contribution detail page, whatever triggered it (a card, a
+// scatter point, a table row, or a key-message link). Covers every exit path, so
+// goToContribution does not need to save separately.
+onBeforeRouteLeave((to) => {
+  if (to.name === 'contribution-detail') saveReturnState()
+})
 
 // The descriptive-only caveat, always from the per-language strings. (The
 // backend also returns a note, but it is deliberately not shown here: the whole
@@ -255,7 +374,14 @@ function setSort(key) {
 }
 
 function goToContribution(id) {
-  router.push(`/evaluation/contributions/${id}`)
+  // Tag the navigation with from=votes-stance so the detail page shows a "Back to
+  // Votes vs. Stance" button that returns here. The return-position snapshot is
+  // taken by the onBeforeRouteLeave guard above.
+  router.push({
+    name: 'contribution-detail',
+    params: { id },
+    query: { from: 'votes-stance' },
+  })
 }
 
 /**
@@ -298,7 +424,26 @@ async function loadOverview() {
   }
 }
 
+// Guards for the deferred scroll restore: `active` goes false once this page is
+// torn down, so a restore that is still waiting (for the child blocks or the
+// timeout) never scrolls the NEXT page; `restoreTimer` holds the pending timeout
+// id so it can be cleared on teardown and when the wait settles.
+let active = true
+let restoreTimer = null
+onBeforeUnmount(() => {
+  active = false
+  if (restoreTimer !== null) {
+    clearTimeout(restoreTimer)
+    restoreTimer = null
+  }
+})
+
 onMounted(async () => {
+  // Read (and clear) any saved return state first, then restore the sort state
+  // synchronously so the table/cards render in the right order straight away.
+  const returnState = readAndClearReturnState()
+  if (returnState) applySortState(returnState)
+
   try {
     const info = await getVotesStanceSnapshotInfo()
     snapshotUtc.value = info.snapshot_utc || ''
@@ -312,6 +457,36 @@ onMounted(async () => {
   // never rejects (it swallows its own errors), so the overview still governs the
   // page's loading/error state on its own.
   await Promise.all([loadOverview(), loadTitles()])
+
+  // Restore the scroll position only after the page has reached its full height,
+  // so the target offset exists. Besides this page's own loads (already awaited
+  // above), wait for the summary and key-message-overview blocks that render above
+  // the table and settle independently. Bound the wait with a timeout so a hung
+  // request can never block the restore. Guard the value and the call: a malformed
+  // scrollY or a missing scrollTo must not break the page.
+  if (returnState && Number.isFinite(returnState.scrollY)) {
+    await Promise.race([
+      Promise.all([summarySignal.promise, kmSignal.promise]),
+      new Promise((resolve) => {
+        restoreTimer = setTimeout(resolve, RESTORE_TIMEOUT_MS)
+      }),
+    ])
+    // The wait is over: drop the timer so it can neither fire nor leak.
+    if (restoreTimer !== null) {
+      clearTimeout(restoreTimer)
+      restoreTimer = null
+    }
+    // If the user has navigated away while we were waiting, do nothing: scrolling
+    // now would move the next page. Re-check after nextTick for the same reason.
+    if (!active) return
+    await nextTick()
+    if (!active) return
+    try {
+      window.scrollTo(0, returnState.scrollY)
+    } catch {
+      // Ignore: scrollTo may be unavailable in some environments.
+    }
+  }
 })
 
 // Reload whenever a control changes; model only matters for source=model and

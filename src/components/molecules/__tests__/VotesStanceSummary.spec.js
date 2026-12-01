@@ -142,4 +142,18 @@ describe('VotesStanceSummary headline', () => {
     const wrapper = await mountSummary()
     expect(wrapper.text()).toContain('sind beide Seiten gleichwertig')
   })
+
+  it('emits "loaded" once after a successful fetch', async () => {
+    getVotesStanceSummary.mockResolvedValue({ headline: headlineBlock() })
+    const wrapper = await mountSummary()
+    expect(wrapper.emitted('loaded')).toHaveLength(1)
+  })
+
+  it('emits "loaded" even when the fetch fails', async () => {
+    getVotesStanceSummary.mockRejectedValue(new Error('boom'))
+    const wrapper = await mountSummary()
+    // The block shows its error state, but still signals it has settled.
+    expect(wrapper.text()).toContain('konnte nicht geladen werden')
+    expect(wrapper.emitted('loaded')).toHaveLength(1)
+  })
 })

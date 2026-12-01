@@ -118,6 +118,10 @@ import {
   formatSignedPp,
 } from '../../i18n/votesStanceExtra.js'
 
+// `loaded` fires once the summary fetch settles (success or error), so the parent
+// page can wait for this block to finish growing before restoring scroll.
+const emit = defineEmits(['loaded'])
+
 // Share the feature-wide language ref so this block flips with the page.
 const { lang } = useVotesStanceStrings()
 const x = computed(() => getVotesStanceExtraStrings(lang.value))
@@ -182,6 +186,8 @@ onMounted(async () => {
     error.value = true
   } finally {
     loading.value = false
+    // Signal the parent regardless of outcome so scroll restore is not blocked.
+    emit('loaded')
   }
 })
 </script>
